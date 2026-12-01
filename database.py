@@ -28,8 +28,13 @@ COLUNAS_TABELA = [
 
 @st.cache_resource
 def get_supabase() -> Client:
-    url = st.secrets.get("SUPABASE_URL") or os.getenv("SUPABASE_URL", "")
-    key = st.secrets.get("SUPABASE_KEY") or os.getenv("SUPABASE_KEY", "")
+    raw_url = st.secrets.get("SUPABASE_URL") or os.getenv("SUPABASE_URL", "")
+    key = (st.secrets.get("SUPABASE_KEY") or os.getenv("SUPABASE_KEY", "")).strip()
+
+    url = raw_url.strip().rstrip("/")
+    if "/rest/v1" in url:
+        url = url.split("/rest/v1")[0].rstrip("/")
+
     if not url or not key:
         raise RuntimeError(
             "Credenciais do Supabase ausentes. Configure SUPABASE_URL e SUPABASE_KEY em .streamlit/secrets.toml."
