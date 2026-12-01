@@ -342,3 +342,20 @@ def salvar_edicoes_lote(df_editado: pd.DataFrame):
             dados["dt_entrega_real"] = _limpar_data(row.get("dt_entrega_real"))
 
         sb.table(TABELA_FUP).update(dados).eq("nf", nf).execute()
+
+def excluir_nfs_lote(nfs: list[str]) -> int:
+    """Remove definitivamente do Supabase uma lista de NFs já arquivadas/exportadas."""
+    if not nfs:
+        return 0
+
+    sb = get_supabase()
+    nfs_limpas = [str(n).strip() for n in nfs if str(n).strip()]
+    removidos = 0
+    tamanho_lote = 500
+
+    for i in range(0, len(nfs_limpas), tamanho_lote):
+        bloco = nfs_limpas[i : i + tamanho_lote]
+        resp = sb.table(TABELA_FUP).delete().in_("nf", bloco).execute()
+        removidos += len(resp.data or [])
+
+    return removidos
