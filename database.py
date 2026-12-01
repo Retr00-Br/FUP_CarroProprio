@@ -1,238 +1,185 @@
-import glob
 import os
-import shutil
-import sqlite3
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 import pandas as pd
-from config import (
-    BASE_DIR,
-    DB_PATH,
-    PASTA_BACKUPS,
-    PASTA_BACKUP_EXTERNO,
-    MODALIDADES_OFICIAIS,
-    detectar_jundiai_orgao_publico,
-)
-from parser_erp import localizar_planilha_repositorio, carregar_extrato_erp
+import streamlit as st
+from supabase import Client, create_client
+from config import MODALIDADES_OFICIAIS, detectar_jundiai_orgao_publico
+
+TABELA_FUP = "entregas_fup"
+
+COLUNAS_TABELA = [
+    "nf",
+    "cliente",
+    "transportadora",
+    "valor_nf",
+    "dt_saida",
+    "dt_entrega_real",
+    "dt_retorno_mao",
+    "dt_romaneio",
+    "romaneio_preenchido",
+    "nf_baixada_sistema",
+    "nao_retornou",
+    "motivo_nao_retorno",
+    "nota_jundiai_orgao",
+    "observacao",
+    "atualizado_em",
+]
 
 
-def get_conn():
-    pasta_db = os.path.dirname(DB_PATH)
-    if pasta_db:
-        os.makedirs(pasta_db, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=30, check_same_thread=False)
-    conn.execute("PRAGMA journal_mode=DELETE;")
-    conn.execute("PRAGMA synchronous=FULL;")
-    return conn
+@st.cache_resource
+def get_supabase() -> Client:
+    url = st.secrets.get("SUPABASE_URL") or os.getenv("SUPABASE_URL", "")
+    key = st.secrets.get("SUPABASE_KEY") or os.getenv("SUPABASE_KEY", "")
+    if not url or not key:
+        raise RuntimeError(
+            "Credenciais do Supabase ausentes. Configure SUPABASE_URL e SUPABASE_KEY em .streamlit/secrets.toml."
+        )
+    return create_client(url, key)
 
 
-def criar_backup_automatico() -> str | None:
-    if not os.path.exists(DB_PATH):
+def _agora_iso() -> str:
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def _limpar_data(val) -> str | None:
+    if val is None or pd.isna(val):
         return None
-    os.makedirs(PASTA_BACKUPS, exist_ok=True)
-    hoje_str = date.today().strftime("%Y%m%d")
-    destino = os.path.join(PASTA_BACKUPS, f"fuphigimed_{hoje_str}.db")
-    shutil.copy2(DB_PATH, destino)
-
-    try:
-        os.makedirs(PASTA_BACKUP_EXTERNO, exist_ok=True)
-        shutil.copy2(DB_PATH, os.path.join(PASTA_BACKUP_EXTERNO, "fuphigimed_ultimo.db"))
-    except OSError:
-        pass
-
-    backups = sorted(glob.glob(os.path.join(PASTA_BACKUPS, "fuphigimed_*.db")))
-    for antigo in backups[:-30]:
-        try:
-            os.remove(antigo)
-        except OSError:
-            pass
-    return destino
+    if isinstance(val, (date, datetime, pd.Timestamp)):
+        return val.strftime("%Y-%m-%d")
+    texto = str(val).strip()
+    if not texto or texto.lower() in ("none", "nan", "nat", "<na>"):
+        return None
+    dt = pd.to_datetime(texto, errors="coerce")
+    return dt.strftime("%Y-%m-%d") if pd.notna(dt) else None
 
 
-def init_db():
-    banco_raiz_antigo = os.path.join(BASE_DIR, "fuphigimed.db")
-    if os.path.exists(banco_raiz_antigo) and not os.path.exists(DB_PATH):
-        os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-        shutil.move(banco_raiz_antigo, DB_PATH)
+def _buscar_todas_linhas(select_cols: str = "*", filtrar_modalidades: bool = True) -> list[dict]:
+    sb = get_supabase()
+    registros: list[dict] = []
+    tamanho_pagina = 1000
+    inicio = 0
 
-    with get_conn() as conn:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS entregas_fup (
-                nf TEXT PRIMARY KEY,
-                cliente TEXT,
-                transportadora TEXT,
-                valor_nf REAL DEFAULT 0.0,
-                dt_saida TEXT,
-                dt_entrega_real TEXT,
-                dt_retorno_mao TEXT,
-                dt_romaneio TEXT,
-                romaneio_preenchido INTEGER DEFAULT 0,
-                nf_baixada_sistema INTEGER DEFAULT 0,
-                nao_retornou INTEGER DEFAULT 0,
-                motivo_nao_retorno TEXT DEFAULT '',
-                nota_jundiai_orgao INTEGER DEFAULT 0,
-                observacao TEXT DEFAULT '',
-                atualizado_em TEXT
-            )
-        """)
-        colunas = [r[1] for r in conn.execute("PRAGMA table_info(entregas_fup)").fetchall()]
-        if "valor_nf" not in colunas:
-            conn.execute("ALTER TABLE entregas_fup ADD COLUMN valor_nf REAL DEFAULT 0.0")
-        if "dt_retorno_mao" not in colunas:
-            conn.execute("ALTER TABLE entregas_fup ADD COLUMN dt_retorno_mao TEXT")
-        if "nao_retornou" not in colunas:
-            conn.execute("ALTER TABLE entregas_fup ADD COLUMN nao_retornou INTEGER DEFAULT 0")
-        if "motivo_nao_retorno" not in colunas:
-            conn.execute("ALTER TABLE entregas_fup ADD COLUMN motivo_nao_retorno TEXT DEFAULT ''")
-        if "nota_jundiai_orgao" not in colunas:
-            conn.execute("ALTER TABLE entregas_fup ADD COLUMN nota_jundiai_orgao INTEGER DEFAULT 0")
-            rows = conn.execute("SELECT nf, cliente FROM entregas_fup").fetchall()
-            for nf_id, cli in rows:
-                if detectar_jundiai_orgao_publico(cli):
-                    conn.execute("UPDATE entregas_fup SET nota_jundiai_orgao = 1 WHERE nf = ?", (nf_id,))
+    while True:
+        query = sb.table(TABELA_FUP).select(select_cols)
+        if filtrar_modalidades:
+            query = query.in_("transportadora", MODALIDADES_OFICIAIS)
+        resp = query.range(inicio, inicio + tamanho_pagina - 1).execute()
+        lote = resp.data or []
+        registros.extend(lote)
+        if len(lote) < tamanho_pagina:
+            break
+        inicio += tamanho_pagina
 
-        # Índices para performance instantânea com grandes volumes de planilhas
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_fup_transp ON entregas_fup(transportadora);")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_fup_romaneio ON entregas_fup(dt_romaneio);")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_fup_orgao ON entregas_fup(nota_jundiai_orgao);")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_fup_nao_ret ON entregas_fup(nao_retornou);")
-
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS controle_ingestao (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                arquivo TEXT,
-                mtime REAL,
-                ultima_execucao TEXT
-            )
-        """)
+    return registros
 
 
 def aplicar_upsert_dataframe(df_erp: pd.DataFrame) -> tuple[int, int]:
-    """Insere em lote todas as novas NFs da planilha e atualiza existentes sem apagar histórico."""
-    init_db()
-    agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    novos_registros = []
-    atualizacoes = []
+    """Insere novas NFs e atualiza dados vindos do ERP no Supabase sem apagar o histórico operacional."""
+    if df_erp.empty:
+        return 0, 0
 
-    with get_conn() as conn:
-        existentes = pd.read_sql("SELECT nf, dt_saida, valor_nf FROM entregas_fup", conn)
-        map_existentes = existentes.set_index("nf").to_dict(orient="index")
+    sb = get_supabase()
+    agora = _agora_iso()
 
-        for _, row in df_erp.iterrows():
-            nf = str(row["nf"])
-            romaneio_ok = 1 if pd.notna(row["dt_romaneio"]) else 0
-            dt_saida_erp = row["dt_romaneio"] if pd.notna(row["dt_romaneio"]) else None
-            valor_nf = float(row["valor_nf"]) if pd.notna(row["valor_nf"]) else 0.0
-            is_orgao = 1 if detectar_jundiai_orgao_publico(row["cliente"]) else 0
+    existentes_raw = _buscar_todas_linhas(
+        select_cols="nf,dt_saida,dt_romaneio,valor_nf,romaneio_preenchido,nota_jundiai_orgao",
+        filtrar_modalidades=False,
+    )
+    map_existentes = {str(r["nf"]): r for r in existentes_raw}
 
-            if nf not in map_existentes:
-                novos_registros.append((
-                    nf, row["cliente"], row["transportadora"], valor_nf, dt_saida_erp,
-                    row["dt_romaneio"], romaneio_ok, is_orgao, agora
-                ))
-            else:
-                antigo = map_existentes[nf]
-                dt_saida_final = antigo["dt_saida"] or dt_saida_erp
-                valor_final = valor_nf if valor_nf > 0 else float(antigo.get("valor_nf") or 0.0)
-                atualizacoes.append((
-                    row["cliente"], row["transportadora"], valor_final,
-                    dt_saida_final, row["dt_romaneio"], romaneio_ok, is_orgao, agora, nf
-                ))
+    novos_qtd = 0
+    atualizados_qtd = 0
+    payload_upsert: list[dict] = []
 
-        if novos_registros:
-            conn.executemany("""
-                INSERT INTO entregas_fup (
-                    nf, cliente, transportadora, valor_nf, dt_saida,
-                    dt_entrega_real, dt_retorno_mao, dt_romaneio,
-                    romaneio_preenchido, nf_baixada_sistema,
-                    nao_retornou, motivo_nao_retorno,
-                    nota_jundiai_orgao, atualizado_em
-                ) VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, ?, 0, 0, '', ?, ?)
-            """, novos_registros)
+    for _, row in df_erp.iterrows():
+        nf = str(row["nf"]).strip()
+        cliente = str(row["cliente"] or "").strip()
+        transportadora = str(row["transportadora"]).strip()
+        dt_rom_erp = _limpar_data(row["dt_romaneio"])
+        romaneio_ok = dt_rom_erp is not None
+        dt_saida_erp = dt_rom_erp
+        valor_nf = float(row["valor_nf"]) if pd.notna(row["valor_nf"]) else 0.0
+        is_orgao_auto = detectar_jundiai_orgao_publico(cliente)
 
-        if atualizacoes:
-            conn.executemany("""
-                UPDATE entregas_fup
-                SET cliente = ?,
-                    transportadora = ?,
-                    valor_nf = ?,
-                    dt_saida = ?,
-                    dt_romaneio = COALESCE(?, dt_romaneio),
-                    romaneio_preenchido = CASE WHEN ? = 1 THEN 1 ELSE romaneio_preenchido END,
-                    nota_jundiai_orgao = CASE WHEN ? = 1 THEN 1 ELSE nota_jundiai_orgao END,
-                    atualizado_em = ?
-                WHERE nf = ?
-            """, atualizacoes)
+        if nf not in map_existentes:
+            novos_qtd += 1
+            payload_upsert.append({
+                "nf": nf,
+                "cliente": cliente,
+                "transportadora": transportadora,
+                "valor_nf": round(valor_nf, 2),
+                "dt_saida": dt_saida_erp,
+                "dt_entrega_real": None,
+                "dt_retorno_mao": None,
+                "dt_romaneio": dt_rom_erp,
+                "romaneio_preenchido": romaneio_ok,
+                "nf_baixada_sistema": False,
+                "nao_retornou": False,
+                "motivo_nao_retorno": "",
+                "nota_jundiai_orgao": is_orgao_auto,
+                "observacao": "",
+                "atualizado_em": agora,
+            })
+        else:
+            atualizados_qtd += 1
+            antigo = map_existentes[nf]
+            dt_saida_final = _limpar_data(antigo.get("dt_saida")) or dt_saida_erp
+            dt_rom_final = dt_rom_erp or _limpar_data(antigo.get("dt_romaneio"))
+            valor_antigo = float(antigo.get("valor_nf") or 0.0)
+            valor_final = round(valor_nf, 2) if valor_nf > 0 else round(valor_antigo, 2)
 
-    criar_backup_automatico()
-    return len(novos_registros), len(atualizacoes)
+            payload_upsert.append({
+                "nf": nf,
+                "cliente": cliente,
+                "transportadora": transportadora,
+                "valor_nf": valor_final,
+                "dt_saida": dt_saida_final,
+                "dt_romaneio": dt_rom_final,
+                "romaneio_preenchido": bool(romaneio_ok or antigo.get("romaneio_preenchido")),
+                "nota_jundiai_orgao": bool(is_orgao_auto or antigo.get("nota_jundiai_orgao")),
+                "atualizado_em": agora,
+            })
 
+    tamanho_lote = 500
+    for i in range(0, len(payload_upsert), tamanho_lote):
+        bloco = payload_upsert[i : i + tamanho_lote]
+        sb.table(TABELA_FUP).upsert(bloco, on_conflict="nf").execute()
 
-def sincronizar_erp_backend():
-    init_db()
-    caminho = localizar_planilha_repositorio()
-    if not caminho:
-        return
-
-    mtime_atual = os.path.getmtime(caminho)
-    with get_conn() as conn:
-        cur = conn.execute("SELECT arquivo, mtime FROM controle_ingestao WHERE id = 1").fetchone()
-        soma_valores = conn.execute(
-            "SELECT COALESCE(SUM(valor_nf), 0) FROM entregas_fup WHERE transportadora IN ('Carro Próprio', 'Carro Técnica')"
-        ).fetchone()[0]
-
-        if cur and cur[0] == caminho and cur[1] == mtime_atual and soma_valores > 0:
-            return
-
-    df_erp = carregar_extrato_erp(caminho)
-    aplicar_upsert_dataframe(df_erp)
-
-    agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    with get_conn() as conn:
-        conn.execute("""
-            INSERT INTO controle_ingestao (id, arquivo, mtime, ultima_execucao)
-            VALUES (1, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-                arquivo = excluded.arquivo,
-                mtime = excluded.mtime,
-                ultima_execucao = excluded.ultima_execucao
-        """, (caminho, mtime_atual, agora))
+    return novos_qtd, atualizados_qtd
 
 
 def carregar_dados(apenas_mes_atual: bool = False) -> pd.DataFrame:
-    init_db()
-    placeholders = ",".join(["?"] * len(MODALIDADES_OFICIAIS))
-    with get_conn() as conn:
-        if apenas_mes_atual:
-            prefixo_mes = date.today().strftime("%Y-%m")
-            df = pd.read_sql(
-                f"""
-                SELECT * FROM entregas_fup
-                WHERE transportadora IN ({placeholders})
-                  AND (
-                      dt_romaneio LIKE ?
-                      OR dt_saida LIKE ?
-                      OR (dt_romaneio IS NULL AND valor_nf > 0)
-                  )
-                """,
-                conn,
-                params=(*MODALIDADES_OFICIAIS, f"{prefixo_mes}%", f"{prefixo_mes}%"),
-            )
-        else:
-            df = pd.read_sql(
-                f"SELECT * FROM entregas_fup WHERE transportadora IN ({placeholders})",
-                conn,
-                params=tuple(MODALIDADES_OFICIAIS),
-            )
+    registros = _buscar_todas_linhas(select_cols="*", filtrar_modalidades=True)
 
-    if "valor_nf" in df.columns:
-        df["valor_nf"] = pd.to_numeric(df["valor_nf"], errors="coerce").fillna(0.0)
-    if "nao_retornou" in df.columns:
-        df["nao_retornou"] = pd.to_numeric(df["nao_retornou"], errors="coerce").fillna(0).astype(int)
-    if "nota_jundiai_orgao" in df.columns:
-        df["nota_jundiai_orgao"] = pd.to_numeric(df["nota_jundiai_orgao"], errors="coerce").fillna(0).astype(int)
-    if "motivo_nao_retorno" in df.columns:
-        df["motivo_nao_retorno"] = df["motivo_nao_retorno"].fillna("")
-    return df
+    if not registros:
+        return pd.DataFrame(columns=COLUNAS_TABELA)
+
+    df = pd.DataFrame(registros)
+    for col in COLUNAS_TABELA:
+        if col not in df.columns:
+            df[col] = None
+
+    df["nf"] = df["nf"].astype(str)
+    df["valor_nf"] = pd.to_numeric(df["valor_nf"], errors="coerce").fillna(0.0)
+
+    for col_bool in ["romaneio_preenchido", "nf_baixada_sistema", "nao_retornou", "nota_jundiai_orgao"]:
+        df[col_bool] = df[col_bool].fillna(False).astype(bool)
+
+    for col_txt in ["cliente", "transportadora", "motivo_nao_retorno", "observacao"]:
+        df[col_txt] = df[col_txt].fillna("").astype(str)
+
+    if apenas_mes_atual:
+        prefixo_mes = date.today().strftime("%Y-%m")
+        rom_str = df["dt_romaneio"].fillna("").astype(str)
+        saida_str = df["dt_saida"].fillna("").astype(str)
+        mask_mes = (
+            rom_str.str.startswith(prefixo_mes)
+            | saida_str.str.startswith(prefixo_mes)
+            | ((rom_str == "") & (df["valor_nf"] > 0))
+        )
+        df = df[mask_mes].copy()
+
+    return df.reset_index(drop=True)
 
 
 def atualizar_registro_individual(
@@ -246,158 +193,152 @@ def atualizar_registro_individual(
     nota_jundiai_orgao: bool,
     observacao: str,
 ):
-    agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    if dt_retorno_mao or nf_baixada_sistema:
-        nao_retornou_final = 0
+    sb = get_supabase()
+    agora = _agora_iso()
+    dt_ret_limpa = _limpar_data(dt_retorno_mao)
+    baixada = bool(nf_baixada_sistema)
+
+    if dt_ret_limpa or baixada:
+        nao_retornou_final = False
         motivo_final = ""
     else:
-        nao_retornou_final = int(bool(nao_retornou))
+        nao_retornou_final = bool(nao_retornou)
         motivo_final = (motivo_nao_retorno or "").strip() if nao_retornou_final else ""
 
-    with get_conn() as conn:
-        conn.execute("""
-            UPDATE entregas_fup
-            SET dt_saida = ?,
-                dt_entrega_real = ?,
-                dt_retorno_mao = ?,
-                nf_baixada_sistema = ?,
-                nao_retornou = ?,
-                motivo_nao_retorno = ?,
-                nota_jundiai_orgao = ?,
-                observacao = ?,
-                atualizado_em = ?
-            WHERE nf = ?
-        """, (
-            dt_saida,
-            dt_entrega_real,
-            dt_retorno_mao,
-            int(bool(nf_baixada_sistema)),
-            nao_retornou_final,
-            motivo_final,
-            int(bool(nota_jundiai_orgao)),
-            observacao,
-            agora,
-            nf,
-        ))
-    criar_backup_automatico()
+    dados = {
+        "dt_saida": _limpar_data(dt_saida),
+        "dt_entrega_real": _limpar_data(dt_entrega_real),
+        "dt_retorno_mao": dt_ret_limpa,
+        "nf_baixada_sistema": baixada,
+        "nao_retornou": nao_retornou_final,
+        "motivo_nao_retorno": motivo_final,
+        "nota_jundiai_orgao": bool(nota_jundiai_orgao),
+        "observacao": (observacao or "").strip(),
+        "atualizado_em": agora,
+    }
+
+    sb.table(TABELA_FUP).update(dados).eq("nf", str(nf)).execute()
 
 
 def registrar_retorno_mao_lote(nfs: list[str], data_retorno: str, baixar_erp: bool = False) -> int:
     if not nfs:
         return 0
-    agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    placeholders = ",".join(["?"] * len(nfs))
-    with get_conn() as conn:
-        if baixar_erp:
-            cur = conn.execute(
-                f"""
-                UPDATE entregas_fup
-                SET dt_retorno_mao = ?,
-                    dt_entrega_real = COALESCE(dt_entrega_real, ?),
-                    nf_baixada_sistema = 1,
-                    nao_retornou = 0,
-                    motivo_nao_retorno = '',
-                    atualizado_em = ?
-                WHERE nf IN ({placeholders})
-                """,
-                (data_retorno, data_retorno, agora, *nfs),
-            )
-        else:
-            cur = conn.execute(
-                f"""
-                UPDATE entregas_fup
-                SET dt_retorno_mao = ?,
-                    dt_entrega_real = COALESCE(dt_entrega_real, ?),
-                    nao_retornou = 0,
-                    motivo_nao_retorno = '',
-                    atualizado_em = ?
-                WHERE nf IN ({placeholders})
-                """,
-                (data_retorno, data_retorno, agora, *nfs),
-            )
-        qtd = cur.rowcount
-    criar_backup_automatico()
-    return qtd
+
+    sb = get_supabase()
+    agora = _agora_iso()
+    nfs_limpas = [str(n).strip() for n in nfs if str(n).strip()]
+    data_ret_iso = _limpar_data(data_retorno)
+
+    resp = (
+        sb.table(TABELA_FUP)
+        .select("nf,dt_entrega_real")
+        .in_("nf", nfs_limpas)
+        .execute()
+    )
+    existentes = resp.data or []
+    if not existentes:
+        return 0
+
+    com_entrega = [r["nf"] for r in existentes if r.get("dt_entrega_real")]
+    sem_entrega = [r["nf"] for r in existentes if not r.get("dt_entrega_real")]
+
+    base_update = {
+        "dt_retorno_mao": data_ret_iso,
+        "nao_retornou": False,
+        "motivo_nao_retorno": "",
+        "atualizado_em": agora,
+    }
+    if baixar_erp:
+        base_update["nf_baixada_sistema"] = True
+
+    if com_entrega:
+        sb.table(TABELA_FUP).update(base_update).in_("nf", com_entrega).execute()
+    if sem_entrega:
+        dados_sem_entrega = {**base_update, "dt_entrega_real": data_ret_iso}
+        sb.table(TABELA_FUP).update(dados_sem_entrega).in_("nf", sem_entrega).execute()
+
+    return len(existentes)
 
 
 def registrar_nao_retornou_lote(nfs: list[str], motivo: str = "") -> int:
     if not nfs:
         return 0
-    agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    placeholders = ",".join(["?"] * len(nfs))
-    with get_conn() as conn:
-        cur = conn.execute(
-            f"""
-            UPDATE entregas_fup
-            SET nao_retornou = 1,
-                motivo_nao_retorno = CASE WHEN ? <> '' THEN ? ELSE motivo_nao_retorno END,
-                atualizado_em = ?
-            WHERE nf IN ({placeholders})
-              AND dt_retorno_mao IS NULL
-              AND nf_baixada_sistema = 0
-            """,
-            (motivo.strip(), motivo.strip(), agora, *nfs),
-        )
-        qtd = cur.rowcount
-    criar_backup_automatico()
-    return qtd
+
+    sb = get_supabase()
+    agora = _agora_iso()
+    nfs_limpas = [str(n).strip() for n in nfs if str(n).strip()]
+    motivo_limpo = (motivo or "").strip()
+
+    resp = (
+        sb.table(TABELA_FUP)
+        .select("nf")
+        .in_("nf", nfs_limpas)
+        .is_("dt_retorno_mao", "null")
+        .eq("nf_baixada_sistema", False)
+        .execute()
+    )
+    elegiveis = [r["nf"] for r in (resp.data or [])]
+    if not elegiveis:
+        return 0
+
+    dados: dict = {
+        "nao_retornou": True,
+        "atualizado_em": agora,
+    }
+    if motivo_limpo:
+        dados["motivo_nao_retorno"] = motivo_limpo
+
+    sb.table(TABELA_FUP).update(dados).in_("nf", elegiveis).execute()
+    return len(elegiveis)
 
 
 def marcar_jundiai_orgao_lote(nfs: list[str], marcar: bool = True) -> int:
     if not nfs:
         return 0
-    agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    placeholders = ",".join(["?"] * len(nfs))
-    with get_conn() as conn:
-        cur = conn.execute(
-            f"""
-            UPDATE entregas_fup
-            SET nota_jundiai_orgao = ?,
-                atualizado_em = ?
-            WHERE nf IN ({placeholders})
-            """,
-            (int(bool(marcar)), agora, *nfs),
-        )
-        qtd = cur.rowcount
-    criar_backup_automatico()
-    return qtd
+
+    sb = get_supabase()
+    agora = _agora_iso()
+    nfs_limpas = [str(n).strip() for n in nfs if str(n).strip()]
+
+    resp = (
+        sb.table(TABELA_FUP)
+        .update({
+            "nota_jundiai_orgao": bool(marcar),
+            "atualizado_em": agora,
+        })
+        .in_("nf", nfs_limpas)
+        .execute()
+    )
+    return len(resp.data or [])
 
 
 def salvar_edicoes_lote(df_editado: pd.DataFrame):
-    agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    lote_updates = []
+    if df_editado.empty:
+        return
+
+    sb = get_supabase()
+    agora = _agora_iso()
+
     for _, row in df_editado.iterrows():
-        dt_ret = row["dt_retorno_mao"]
-        baixada = bool(row["nf_baixada_sistema"])
+        nf = str(row["nf"]).strip()
+        dt_ret = _limpar_data(row.get("dt_retorno_mao"))
+        baixada = bool(row.get("nf_baixada_sistema", False))
         nao_ret = False if (dt_ret or baixada) else bool(row.get("nao_retornou", False))
         motivo = "" if not nao_ret else str(row.get("motivo_nao_retorno") or "").strip()
         is_orgao = bool(row.get("nota_jundiai_orgao", False))
 
-        lote_updates.append((
-            row["dt_saida"],
-            row["dt_entrega_real"],
-            dt_ret,
-            int(baixada),
-            int(nao_ret),
-            motivo,
-            int(is_orgao),
-            row["observacao"],
-            agora,
-            str(row["nf"]),
-        ))
+        dados: dict = {
+            "dt_saida": _limpar_data(row.get("dt_saida")),
+            "dt_retorno_mao": dt_ret,
+            "nf_baixada_sistema": baixada,
+            "nao_retornou": nao_ret,
+            "motivo_nao_retorno": motivo,
+            "nota_jundiai_orgao": is_orgao,
+            "observacao": str(row.get("observacao") or "").strip(),
+            "atualizado_em": agora,
+        }
 
-    with get_conn() as conn:
-        conn.executemany("""
-            UPDATE entregas_fup
-            SET dt_saida = ?,
-                dt_entrega_real = ?,
-                dt_retorno_mao = ?,
-                nf_baixada_sistema = ?,
-                nao_retornou = ?,
-                motivo_nao_retorno = ?,
-                nota_jundiai_orgao = ?,
-                observacao = ?,
-                atualizado_em = ?
-            WHERE nf = ?
-        """, lote_updates)
-    criar_backup_automatico()
+        if "dt_entrega_real" in df_editado.columns:
+            dados["dt_entrega_real"] = _limpar_data(row.get("dt_entrega_real"))
+
+        sb.table(TABELA_FUP).update(dados).eq("nf", nf).execute()

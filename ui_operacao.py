@@ -31,10 +31,19 @@ def _extrair_lista_nfs(texto_busca: str) -> list[str]:
     return [t.strip() for t in tokens if t.strip().isdigit()]
 
 
+def _formatar_timestamp_exibicao(val) -> str:
+    if pd.isna(val) or val is None or not str(val).strip():
+        return "—"
+    dt = pd.to_datetime(val, errors="coerce")
+    if pd.notna(dt):
+        return dt.strftime("%d/%m/%Y %H:%M:%S")
+    return str(val)
+
+
 def renderizar_aba_operacao(df: pd.DataFrame):
     mes_atual = date.today().strftime("%Y-%m")
     competencias = sorted([c for c in df["competencia"].unique() if c != "Sem Data"], reverse=True)
-    opcoes_periodo = ["Todos os Meses (Banco Completo)"] + competencias
+    opcoes_periodo = ["Todos os Meses (Base Completa)"] + competencias
     if "Sem Data" in df["competencia"].values:
         opcoes_periodo.append("Sem Data")
     idx_padrao = opcoes_periodo.index(mes_atual) if mes_atual in opcoes_periodo else 0
@@ -96,7 +105,7 @@ def renderizar_aba_operacao(df: pd.DataFrame):
             )
 
     df_filtrado = df.copy()
-    if filtro_periodo != "Todos os Meses (Banco Completo)":
+    if filtro_periodo != "Todos os Meses (Base Completa)":
         df_filtrado = df_filtrado[df_filtrado["competencia"] == filtro_periodo]
     if filtro_mod != "Todas":
         df_filtrado = df_filtrado[df_filtrado["transportadora"] == filtro_mod]
@@ -153,7 +162,7 @@ def renderizar_aba_operacao(df: pd.DataFrame):
                         data_retorno=data_lote_mao.strftime("%Y-%m-%d"),
                         baixar_erp=False,
                     )
-                    st.toast(f"{qtd} NF(s) registradas como voltadas para a mão!", icon="✅")
+                    st.toast(f"{qtd} NF(s) registradas no Supabase como voltadas para a mão!", icon="✅")
                     st.rerun()
             with b_c4:
                 st.write("")
@@ -162,7 +171,7 @@ def renderizar_aba_operacao(df: pd.DataFrame):
                         nfs=df_filtrado["nf"].tolist(),
                         motivo=motivo_lote,
                     )
-                    st.toast(f"{qtd} NF(s) marcadas como Não Retornou!", icon="⚠️")
+                    st.toast(f"{qtd} NF(s) marcadas no Supabase como Não Retornou!", icon="⚠️")
                     st.rerun()
             with b_c5:
                 st.write("")
@@ -207,7 +216,7 @@ def renderizar_aba_operacao(df: pd.DataFrame):
             reg = df[df["nf"] == nf_selecionada].iloc[0]
 
             with sel_col2:
-                ultima_att = reg["atualizado_em"] if pd.notna(reg["atualizado_em"]) else "—"
+                ultima_att = _formatar_timestamp_exibicao(reg["atualizado_em"])
                 valor_fmt = formatar_brl(reg["valor_nf"])
                 tag_orgao = " · 🏛️ Jundiaí / Órgão Público" if reg["is_jundiai_orgao"] else ""
                 st.markdown(
@@ -215,7 +224,7 @@ def renderizar_aba_operacao(df: pd.DataFrame):
                     f"**Veículo:** `{reg['transportadora']}` &nbsp;|&nbsp; "
                     f"**Valor NF:** `{valor_fmt}` &nbsp;|&nbsp; "
                     f"**Status:** {reg['status_fluxo']}{tag_orgao}<br>"
-                    f"<span style='font-size:0.8rem; color:#64748b;'>Última atualização salva no banco: {ultima_att}</span>",
+                    f"<span style='font-size:0.8rem; color:#64748b;'>Última atualização no Supabase: {ultima_att}</span>",
                     unsafe_allow_html=True,
                 )
 
@@ -290,7 +299,7 @@ def renderizar_aba_operacao(df: pd.DataFrame):
                 with o2:
                     st.write("")
                     salvar_btn = st.form_submit_button(
-                        "💾 Salvar no Banco",
+                        "💾 Salvar no Supabase",
                         type="primary",
                         use_container_width=True,
                     )
@@ -307,12 +316,11 @@ def renderizar_aba_operacao(df: pd.DataFrame):
                         nota_jundiai_orgao=jundiai_orgao_in,
                         observacao=obs_in,
                     )
-                    st.toast(f"NF {nf_selecionada} gravada permanentemente!", icon="✅")
+                    st.toast(f"NF {nf_selecionada} gravada no Supabase!", icon="✅")
                     st.rerun()
 
     st.write("")
 
-    # --- PAINEL DEDICADO DE TICAGEM RÁPIDA: NOTAS DE JUNDIAÍ & ÓRGÃOS PÚBLICOS (TJ, TRE, ETC.) ---
     with st.expander("🏛️ Painel de Ticagem — Notas de Jundiaí & Órgãos Públicos (TJ, TRE e afins)", expanded=False):
         df_orgaos = df_filtrado[df_filtrado["is_jundiai_orgao"]].copy()
         st.caption(
@@ -371,14 +379,8 @@ def renderizar_aba_operacao(df: pd.DataFrame):
                 key="grade_jundiai_orgaos",
             )
             if st.button("💾 Salvar Ticagem Jundiaí / Órgãos Públicos", type="primary"):
-                df_salvar_org = editado_orgaos.copy()
-                for col in ["dt_saida", "dt_entrega_real", "dt_retorno_mao"]:
-                    if col not in df_salvar_org.columns:
-                        df_salvar_org[col] = None
-                    else:
-                        df_salvar_org[col] = pd.to_datetime(df_salvar_org[col], errors="coerce").dt.strftime("%Y-%m-%d")
-                salvar_edicoes_lote(df_salvar_org)
-                st.toast("Ticagem de Jundiaí / Órgãos Públicos salva!", icon="🏛️")
+                salvar_edicoes_lote(editado_orgaos)
+                st.toast("Ticagem de Jundiaí / Órgãos Públicos salva no Supabase!", icon="🏛️")
                 st.rerun()
 
     st.write("")
@@ -447,11 +449,8 @@ def renderizar_aba_operacao(df: pd.DataFrame):
     b_col1, b_col2, _ = st.columns([1.4, 1.5, 3])
     with b_col1:
         if st.button("💾 Salvar Alterações da Tabela", type="primary", use_container_width=True):
-            df_salvar = editado.copy()
-            for col in ["dt_saida", "dt_entrega_real", "dt_retorno_mao"]:
-                df_salvar[col] = pd.to_datetime(df_salvar[col], errors="coerce").dt.strftime("%Y-%m-%d")
-            salvar_edicoes_lote(df_salvar)
-            st.toast("Edições salvas no banco local!", icon="✅")
+            salvar_edicoes_lote(editado)
+            st.toast("Edições salvas no Supabase!", icon="✅")
             st.rerun()
 
     with b_col2:

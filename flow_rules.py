@@ -17,11 +17,11 @@ def enriquecer_fluxo_frota(df: pd.DataFrame) -> pd.DataFrame:
 
     df["valor_nf"] = pd.to_numeric(df["valor_nf"], errors="coerce").fillna(0.0)
     df["ja_saiu"] = df["dt_saida"].notna()
-    df["baixada_erp"] = df["nf_baixada_sistema"].fillna(0).astype(int) == 1
+    df["baixada_erp"] = df["nf_baixada_sistema"].fillna(False).astype(bool)
     df["nf_na_mao"] = df["dt_retorno_mao"].notna() | df["baixada_erp"]
-    df["is_jundiai_orgao"] = df["nota_jundiai_orgao"].fillna(0).astype(int) == 1
+    df["is_jundiai_orgao"] = df["nota_jundiai_orgao"].fillna(False).astype(bool)
     df["flag_nao_retornou"] = (
-        (df["nao_retornou"].fillna(0).astype(int) == 1) & (~df["nf_na_mao"])
+        df["nao_retornou"].fillna(False).astype(bool) & (~df["nf_na_mao"])
     )
 
     dt_ref = df["dt_romaneio"].fillna(df["dt_saida"])

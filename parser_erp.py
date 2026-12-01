@@ -1,9 +1,9 @@
+import csv
 import io
 import os
 import re
-import glob
 import pandas as pd
-from config import BASE_DIR, PASTA_DADOS_LOCAIS, MODALIDADES_MAP
+from config import MODALIDADES_MAP
 
 
 def normalizar_modalidade(nome) -> str | None:
@@ -69,20 +69,42 @@ def _encontrar_coluna_valor(df: pd.DataFrame) -> str | None:
     return None
 
 
-def localizar_planilha_repositorio() -> str | None:
-    candidatos = []
-    for pasta in [PASTA_DADOS_LOCAIS, BASE_DIR]:
-        if os.path.isdir(pasta):
-            candidatos.extend(glob.glob(os.path.join(pasta, "SLA*.xls*")))
-            candidatos.extend(glob.glob(os.path.join(pasta, "ROMANEIO*.xls*")))
-    if not candidatos:
-        return None
-    candidatos.sort(key=lambda p: os.path.getmtime(p), reverse=True)
-    return candidatos[0]
+def _ler_tabela_bruta(raw_bytes: bytes) -> pd.DataFrame:
+    # 1. Tenta leitura como texto/CSV detectando delimitador (;, \t, ,)
+    for enc in ("utf-8-sig", "latin1", "cp1252"):
+        try:
+            amostra = raw_bytes[:4096].decode(enc)
+            primeira_linha = amostra.splitlines()[0] if amostra.splitlines() else ""
+            if any(sep in primeira_linha for sep in (";", "\t", ",")):
+                try:
+                    dialeto = csv.Sniffer().sniff(amostra, delimiters=";\t,")
+                    separadores = [dialeto.delimiter, ";", "\t", ","]
+                except csv.Error:
+                    separadores = [";", "\t", ","]
+
+                vistos = set()
+                for sep in separadores:
+                    if sep in vistos:
+                        continue
+                    vistos.add(sep)
+                    temp = pd.read_csv(
+                        io.BytesIO(raw_bytes),
+                        sep=sep,
+                        encoding=enc,
+                        dtype=str,
+                        on_bad_lines="skip",
+                    )
+                    if len(temp.columns) >= 4:
+                        return temp
+        except Exception:
+            continue
+
+    # 2. Fallback para planilhas Excel binárias (.xls / .xlsx)
+    return pd.read_excel(io.BytesIO(raw_bytes), dtype=str)
 
 
 def carregar_extrato_erp(fonte) -> pd.DataFrame:
-    """Lê todo o extrato de romaneios de Carro Próprio e Carro Técnica sem limite de linhas."""
+    """Lê extratos CSV (;, TAB, ,) ou Excel de Carro Próprio e Carro Técnica para o Supabase."""
     if hasattr(fonte, "getvalue"):
         raw_bytes = fonte.getvalue()
     elif isinstance(fonte, (str, os.PathLike)):
@@ -91,19 +113,7 @@ def carregar_extrato_erp(fonte) -> pd.DataFrame:
     else:
         raw_bytes = fonte.read()
 
-    df = None
-    for enc in ("latin1", "utf-8", "cp1252"):
-        try:
-            temp = pd.read_csv(io.BytesIO(raw_bytes), sep="\t", encoding=enc)
-            if len(temp.columns) >= 4:
-                df = temp
-                break
-        except Exception:
-            continue
-
-    if df is None:
-        df = pd.read_excel(io.BytesIO(raw_bytes))
-
+    df = _ler_tabela_bruta(raw_bytes)
     df.columns = [re.sub(r"\s+", " ", str(c)).strip() for c in df.columns]
 
     col_cliente = next((c for c in df.columns if "CLIENTE" in c.upper()), df.columns[0])
@@ -117,6 +127,9 @@ def carregar_extrato_erp(fonte) -> pd.DataFrame:
 
     df["Modalidade"] = df[col_transp].apply(normalizar_modalidade)
     df = df[df["Modalidade"].notna()].copy()
+
+    if df.empty:
+        return pd.DataFrame(columns=["nf", "cliente", "transportadora", "dt_romaneio", "valor_nf"])
 
     df["NF_LIMPA"] = (
         df[col_nf]
@@ -136,7 +149,7 @@ def carregar_extrato_erp(fonte) -> pd.DataFrame:
             errors="coerce",
         )
         if dt_rom_raw.isna().all():
-            dt_rom_raw = pd.to_datetime(df[col_romaneio], errors="coerce")
+            dt_rom_raw = pd.to_datetime(df[col_romaneio], dayfirst=True, errors="coerce")
         df["dt_rom_dt"] = dt_rom_raw.where(dt_rom_raw.dt.year >= 2020, pd.NaT)
     else:
         df["dt_rom_dt"] = pd.NaT
@@ -151,10 +164,15 @@ def carregar_extrato_erp(fonte) -> pd.DataFrame:
         })
     )
 
+    dt_romaneio_iso = [
+        d.strftime("%Y-%m-%d") if pd.notna(d) else None
+        for d in df_agrupado["dt_rom_dt"]
+    ]
+
     return pd.DataFrame({
-        "nf": df_agrupado["NF_LIMPA"],
-        "cliente": df_agrupado[col_cliente],
-        "transportadora": df_agrupado["Modalidade"],
-        "dt_romaneio": df_agrupado["dt_rom_dt"].dt.strftime("%Y-%m-%d"),
-        "valor_nf": df_agrupado["valor_nf"].round(2),
+        "nf": df_agrupado["NF_LIMPA"].astype(str),
+        "cliente": df_agrupado[col_cliente].fillna("").astype(str),
+        "transportadora": df_agrupado["Modalidade"].astype(str),
+        "dt_romaneio": dt_romaneio_iso,
+        "valor_nf": df_agrupado["valor_nf"].round(2).astype(float),
     }).reset_index(drop=True)

@@ -3,18 +3,6 @@ import glob
 import streamlit as st
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-PASTA_DADOS_LOCAIS = os.path.join(BASE_DIR, "dados_privados")
-PASTA_BACKUPS = os.path.join(PASTA_DADOS_LOCAIS, "backups")
-PASTA_BACKUP_EXTERNO = os.path.join(os.path.expanduser("~"), "Documents", "Backup_FUPHigimed")
-
-os.makedirs(PASTA_DADOS_LOCAIS, exist_ok=True)
-os.makedirs(PASTA_BACKUPS, exist_ok=True)
-try:
-    os.makedirs(PASTA_BACKUP_EXTERNO, exist_ok=True)
-except OSError:
-    pass
-
-DB_PATH = os.path.join(PASTA_DADOS_LOCAIS, "fuphigimed.db")
 
 AZUL_MARINHO_MASTER = "#163274"
 AZUL_CIANO_HIGIMED = "#0089C4"
